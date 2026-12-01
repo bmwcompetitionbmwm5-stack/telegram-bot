@@ -131,7 +131,7 @@ def tarixni_qisqartir(tarix: list[types.Content]):
 async def gemini_javob(contents):
     oxirgi_xato = None
     for model in MODELLAR:
-        for urinish in range(2):
+        for urinish in range(3):
             try:
                 response = await client.aio.models.generate_content(
                     model=model,
@@ -146,7 +146,7 @@ async def gemini_javob(contents):
             except Exception as e:
                 oxirgi_xato = e
                 logging.warning("%s modeli xato berdi: %s", model, e)
-                await asyncio.sleep(2)
+                await asyncio.sleep(3 * (urinish + 1))
     raise oxirgi_xato or ValueError("Model bo'sh javob qaytardi")
 
 
