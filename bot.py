@@ -26,7 +26,7 @@ if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     )
 
 # Birinchisi band bo'lsa, bot keyingisini sinaydi
-MODELLAR = ["gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-flash-latest"]
+MODELLAR = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
 MAX_HISTORY = 20  # har bir foydalanuvchi uchun saqlanadigan oxirgi xabarlar soni
 
 SYSTEM_PROMPT = (
