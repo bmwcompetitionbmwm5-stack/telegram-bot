@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import os
 import re
@@ -6,6 +7,7 @@ import re
 import httpx
 from google import genai
 from google.genai import types
+from PIL import Image, ImageFilter, ImageOps
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import Forbidden, RetryAfter
@@ -35,6 +37,7 @@ if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
 # Birinchisi ishlamasa, bot keyingisini sinaydi
 MODELLAR = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
 MAX_HISTORY = 20  # har bir foydalanuvchi uchun saqlanadigan oxirgi xabarlar soni
+MAX_RASM_HAJMI = 15 * 1024 * 1024  # 15 MB
 
 SYSTEM_PROMPT = (
     "Sen foydalanuvchining Telegram'dagi aqlli AI yordamchisisan. "
@@ -42,12 +45,19 @@ SYSTEM_PROMPT = (
     "Javoblaring aniq, do'stona va tushunarli bo'lsin. Telegram uchun juda uzun yozma."
 )
 
+# Rasmga yozilgan izohda shu so'zlar bo'lsa, rasm tiniqlashtiriladi (Gemini'ga yuborilmaydi)
+YAXSHILASH_SOZLARI = re.compile(r"tiniq|aniqlash|yaxshila|ravshan|sharpen|enhance|unblur", re.I)
+STANDART_RASM_SAVOLI = (
+    "Bu rasmda nima borligini qisqa tushuntir. "
+    "Agar rasmda matn bo'lsa, uni o'qib, o'zbek tiliga tarjima qil."
+)
+
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # tokenni logda ko'rsatmaslik uchun
 
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=30000),
+    http_options=types.HttpOptions(timeout=60000),
 )
 
 # Har bir foydalanuvchi uchun suhbat tarixi (bot qayta ishga tushsa, tozalanadi)
@@ -111,14 +121,21 @@ def xabar(rol: str, matn: str) -> types.Content:
     return types.Content(role=rol, parts=[types.Part(text=matn)])
 
 
-async def gemini_javob(tarix):
+def tarixni_qisqartir(tarix: list[types.Content]):
+    # Oxirgi MAX_HISTORY ta xabarni qoldiramiz (birinchi xabar doim "user" bo'lishi kerak)
+    del tarix[:-MAX_HISTORY]
+    while tarix and tarix[0].role != "user":
+        tarix.pop(0)
+
+
+async def gemini_javob(contents):
     oxirgi_xato = None
     for model in MODELLAR:
         for urinish in range(2):
             try:
                 response = await client.aio.models.generate_content(
                     model=model,
-                    contents=tarix,
+                    contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,
                         max_output_tokens=1024,
@@ -133,12 +150,20 @@ async def gemini_javob(tarix):
     raise oxirgi_xato or ValueError("Model bo'sh javob qaytardi")
 
 
+async def javob_yubor(update: Update, matn: str):
+    # Telegram bitta xabarda 4096 belgidan ko'pini qabul qilmaydi
+    for i in range(0, len(matn), 4000):
+        await update.message.reply_text(matn[i : i + 4000])
+
+
 # ====== ODDIY FOYDALANUVCHI BUYRUQLARI ======
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await foydalanuvchi_qosh(update.effective_user.id)
     await update.message.reply_text(
         "Salom! 👋 Men AI yordamchiman 🤖\n"
-        "Menga istalgan savolingizni yozing.\n\n"
+        "Menga istalgan savolingizni yozing yoki rasm yuboring:\n"
+        "• rasm yuborsangiz, men uni tushuntiraman yoki undagi matnni tarjima qilaman\n"
+        "• rasmga \"tiniqlashtir\" deb yozsangiz, uni tiniqlashtiraman\n\n"
         "/reset - suhbatni noldan boshlash"
     )
 
@@ -155,11 +180,7 @@ async def javob(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     tarix = suhbatlar.setdefault(user_id, [])
     tarix.append(xabar("user", matn))
-
-    # Tarixni qisqartirish (birinchi xabar doim "user" bo'lishi kerak)
-    del tarix[:-MAX_HISTORY]
-    while tarix and tarix[0].role != "user":
-        tarix.pop(0)
+    tarixni_qisqartir(tarix)
 
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id, action=ChatAction.TYPING
@@ -176,10 +197,96 @@ async def javob(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     tarix.append(xabar("model", javob_matni))
+    await javob_yubor(update, javob_matni)
 
-    # Telegram bitta xabarda 4096 belgidan ko'pini qabul qilmaydi
-    for i in range(0, len(javob_matni), 4000):
-        await update.message.reply_text(javob_matni[i : i + 4000])
+
+# ====== RASMLAR ======
+def rasmni_yaxshila(data: bytes) -> bytes:
+    """Oddiy tiniqlashtirish: kontrast + o'tkirlik (+ kichik rasmni 2x kattalashtirish).
+    Yo'qolgan detallarni tiklay olmaydi, faqat ozgina xira rasmni yaxshilaydi."""
+    img = Image.open(io.BytesIO(data))
+    img = ImageOps.exif_transpose(img).convert("RGB")
+
+    if max(img.size) <= 1600:
+        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
+
+    img = ImageOps.autocontrast(img, cutoff=0.5)
+    img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=160, threshold=2))
+
+    chiqish = io.BytesIO()
+    img.save(chiqish, format="JPEG", quality=95)
+    return chiqish.getvalue()
+
+
+async def rasm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    await foydalanuvchi_qosh(user_id)
+
+    if msg.photo:
+        fayl_obyekti = msg.photo[-1]
+        mime = "image/jpeg"
+    else:
+        fayl_obyekti = msg.document
+        mime = fayl_obyekti.mime_type or "image/jpeg"
+
+    if fayl_obyekti.file_size and fayl_obyekti.file_size > MAX_RASM_HAJMI:
+        await msg.reply_text("Rasm juda katta (15 MB gacha bo'lsin).")
+        return
+
+    try:
+        fayl = await fayl_obyekti.get_file()
+        data = bytes(await fayl.download_as_bytearray())
+    except Exception as e:
+        logging.exception("Rasmni yuklab olib bo'lmadi: %s", e)
+        await msg.reply_text("Rasmni yuklab ola olmadim 😔 Qayta yuborib ko'ring.")
+        return
+
+    sarlavha = (msg.caption or "").strip()
+
+    # 1) Tiniqlashtirish
+    if sarlavha and YAXSHILASH_SOZLARI.search(sarlavha):
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+        try:
+            natija = await asyncio.to_thread(rasmni_yaxshila, data)
+        except Exception as e:
+            logging.exception("Rasmni qayta ishlashda xato: %s", e)
+            await msg.reply_text("Rasmni qayta ishlab bo'lmadi 😔 Boshqa rasm yuborib ko'ring.")
+            return
+        await msg.reply_document(
+            document=io.BytesIO(natija),
+            filename="tiniq.jpg",
+            caption=(
+                "✅ Tayyor! Eslatma: bu oddiy tiniqlashtirish, "
+                "juda xira rasmdagi yo'qolgan detallarni tiklay olmaydi."
+            ),
+        )
+        return
+
+    # 2) Rasmni tushunish / matnni tarjima qilish (Gemini)
+    savol = sarlavha or STANDART_RASM_SAVOLI
+    tarix = suhbatlar.setdefault(user_id, [])
+    rasm_xabari = types.Content(
+        role="user",
+        parts=[types.Part.from_bytes(data=data, mime_type=mime), types.Part(text=savol)],
+    )
+
+    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    try:
+        javob_matni = await gemini_javob(tarix + [rasm_xabari])
+    except Exception as e:
+        logging.exception("Gemini API xatosi (rasm): %s", e)
+        await msg.reply_text(
+            "Kechirasiz, rasmni hozir ko'rib chiqa olmadim 😔 Birozdan keyin qayta urinib ko'ring."
+        )
+        return
+
+    # Tarixda rasmning o'zini emas, faqat matnni saqlaymiz (xotira tejash uchun)
+    tarix.append(xabar("user", f"[Foydalanuvchi rasm yubordi] {savol}"))
+    tarix.append(xabar("model", javob_matni))
+    tarixni_qisqartir(tarix)
+    await javob_yubor(update, javob_matni)
 
 
 # ====== ADMIN BUYRUQLARI (faqat ADMIN_ID uchun) ======
@@ -290,6 +397,7 @@ def main():
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("reklama", reklama))
     app.add_handler(CallbackQueryHandler(reklama_tugma, pattern=r"^reklama_(yuborish|bekor)$"))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, rasm))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, javob))
 
     # Render o'zi RENDER_EXTERNAL_URL va PORT beradi -> webhook rejimi.
